@@ -1,146 +1,250 @@
 #!/usr/bin/env python3
-"""Интерактивный поиск по doctors.db + запись выбранного врача в doctor_info.json."""
-import sqlite3
-import sys
+"""
+Интерактивный поиск врача через API Горздрава и добавление в отслеживание.
+
+Сохраняет врача в:
+  - doctor_info.json  (словарь id -> инфо)
+  - watchlist.json    (список словарей с lpu_id)
+
+Запуск:
+  python3 search_db.py
+"""
+
 import json
 import os
+import sys
+from pathlib import Path
 
-DB_PATH = "doctors.db"
-DOCTOR_INFO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doctor_info.json")
+# Доверяем системным сертификатам (актуально для Orange Pi)
+CERT_PATH = "/etc/ssl/certs/ca-certificates.crt"
+if os.path.exists(CERT_PATH):
+    os.environ.setdefault("SSL_CERT_FILE", CERT_PATH)
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", CERT_PATH)
 
-def connect():
+import requests
+
+API = "https://gorzdrav.spb.ru/_api/api/v2"
+TIMEOUT = 10
+
+BASE = Path(__file__).resolve().parent
+WATCHLIST_FILE = BASE / "watchlist.json"
+DOCTOR_INFO_FILE = BASE / "doctor_info.json"
+
+DEFAULT_DISTRICT_ID = "16"  # Пушкинский
+
+
+def fetch(path: str):
+    url = f"{API}{path}"
     try:
-        return sqlite3.connect(DB_PATH)
-    except sqlite3.Error as e:
-        print(f"Ошибка открытия БД: {e}")
-        sys.exit(1)
+        r = requests.get(url, timeout=TIMEOUT)
+        if r.status_code != 200:
+            print(f"  [!] HTTP {r.status_code}: {url}")
+            return []
+        data = r.json()
+        if not data.get("success"):
+            print(f"  [!] API success=false для {path}")
+            return []
+        return data.get("result") or []
+    except Exception as e:
+        print(f"  [!] Ошибка запроса {url}: {e}")
+        return []
 
-def list_lpus(conn):
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT d.lpu_id, d.lpu_name, l.address, COUNT(*) as cnt
-        FROM doctors d
-        LEFT JOIN lpus l ON l.id = d.lpu_id
-        GROUP BY d.lpu_id, d.lpu_name, l.address
-        ORDER BY d.lpu_name
-    """)
-    return cur.fetchall()
 
-def list_specialities(conn, lpu_id):
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT speciality_id, speciality_name, COUNT(*) as cnt
-        FROM doctors
-        WHERE lpu_id = ?
-        GROUP BY speciality_id, speciality_name
-        ORDER BY speciality_name
-    """, (lpu_id,))
-    return cur.fetchall()
-
-def list_doctors(conn, lpu_id, speciality_id):
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT id, name
-        FROM doctors
-        WHERE lpu_id = ? AND speciality_id = ?
-        ORDER BY name
-    """, (lpu_id, speciality_id))
-    return cur.fetchall()
-
-def choose(prompt, items, display):
+def choose_from_list(title: str, items: list, label_fn):
+    """
+    Показывает нумерованный список и просит выбрать.
+    Поддерживает:
+      - номер из списка
+      - 's текст' — фильтр по подстроке
+      - 'a' — показать все (сбросить фильтр)
+      - '0' — отмена
+    Возвращает выбранный элемент или None.
+    """
     if not items:
-        print("  (пусто)")
+        print(f"{title}: пусто.")
         return None
-    for i, item in enumerate(items, 1):
-        print(f"  {i}. {display(item)}")
-    print()
+
+    filtered = items
     while True:
-        raw = input(f"{prompt} (номер, 0 — назад): ").strip()
+        print(f"\n=== {title} ({len(filtered)} из {len(items)}) ===")
+        for i, it in enumerate(filtered, 1):
+            print(f"  {i:3d}. {label_fn(it)}")
+        print("  0 — назад/отмена | s <текст> — фильтр | a — все")
+
+        try:
+            raw = input("Выбор: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+
         if raw == "0":
             return None
-        if raw.isdigit() and 1 <= int(raw) <= len(items):
-            return items[int(raw) - 1]
-        print("  Неверный ввод, попробуйте снова.")
+        if raw.lower().startswith("s "):
+            q = raw[2:].strip().lower()
+            filtered = [
+                it for it in items
+                if q in label_fn(it).lower()
+            ]
+            if not filtered:
+                print("Ничего не найдено по фильтру.")
+                filtered = items
+            continue
+        if raw.lower() == "a":
+            filtered = items
+            continue
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(filtered):
+                return filtered[idx - 1]
+        print("Некорректный ввод.")
 
-def save_doctor_info(lpu_id, lpu_name, lpu_address, spec_id, spec_name, doctor_id, doctor_name):
-    data = {
-        "doctor_name": doctor_name,
-        "speciality": spec_name,
-        "speciality_id": str(spec_id),
-        "lpu_name": lpu_name,
-        "lpu_address": lpu_address or "",
-        "lpu_id": str(lpu_id),
-        "doctor_id": str(doctor_id),
-    }
-    with open(DOCTOR_INFO_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    print(f"\n✅ Сохранено в {DOCTOR_INFO_FILE}:")
-    print(f"   Врач: {doctor_name}")
-    print(f"   Специальность: {spec_name}")
-    print(f"   Поликлиника: {lpu_name}")
-    if lpu_address:
-        print(f"   Адрес: {lpu_address}")
-    print(f"   ID врача: {doctor_id}")
-    print(f"   ID ЛПУ: {lpu_id}")
-    print(f"   ID специальности: {spec_id}")
+
+def lpu_label(x: dict) -> str:
+    short = x.get("lpuShortName") or ""
+    full = x.get("lpuFullName") or ""
+    addr = x.get("address") or x.get("lpuAddress") or ""
+    parts = [short or full or "—"]
+    if short and full and full.strip() != short.strip():
+        parts.append(full)
+    if addr:
+        parts.append(addr)
+    return f"{' — '.join(parts)} (id={x.get('id')})"
+
+
+def doctor_label(x: dict) -> str:
+    name = x.get("name") or "—"
+    did = x.get("id")
+    free = x.get("freeTicketCount", 0)
+    aria = x.get("ariaNumber") or "—"
+    nearest = x.get("nearestDate") or "—"
+    return f"{name} (id={did}, талонов: {free}, участок: {aria}, ближайший: {nearest})"
+
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def save_doctor(record: dict):
+    did = str(record["id"])
+
+    # 1. doctor_info.json — словарь id -> инфо
+    info = load_json(DOCTOR_INFO_FILE, {})
+    if isinstance(info, list):
+        info = {str(x.get("id")): x for x in info if isinstance(x, dict)}
+    elif not isinstance(info, dict):
+        info = {}
+    info[did] = record
+    DOCTOR_INFO_FILE.write_text(
+        json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    # 2. watchlist.json — список словарей
+    raw = load_json(WATCHLIST_FILE, [])
+    if isinstance(raw, dict):
+        raw = raw.get("doctors", list(raw.values()))
+    if not isinstance(raw, list):
+        raw = []
+
+    existing = []
+    found = False
+    for item in raw:
+        if isinstance(item, str):
+            item_obj = {"id": item}
+        elif isinstance(item, dict):
+            item_obj = dict(item)
+        else:
+            continue
+        if str(item_obj.get("id") or item_obj.get("doctor_id")) == did:
+            item_obj.update(record)
+            found = True
+        existing.append(item_obj)
+
+    if not found:
+        existing.append(record)
+
+    WATCHLIST_FILE.write_text(
+        json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
 
 def main():
-    conn = connect()
-    while True:
-        print("\n" + "=" * 70)
-        print("  ПОИСК ПО БАЗЕ ВРАЧЕЙ")
-        print("=" * 70)
+    print("Поиск врача для отслеживания")
+    districts = fetch("/shared/districts")
+    if not districts:
+        print("Не удалось получить список районов.")
+        sys.exit(1)
 
-        lpus = list_lpus(conn)
-        if not lpus:
-            print("В базе нет данных. Запустите build_db.py.")
-            return
+    # Пушкинский по умолчанию ставим первым
+    districts.sort(key=lambda d: 0 if str(d.get("id")) == DEFAULT_DISTRICT_ID else 1)
 
-        print(f"\nПоликлиники ({len(lpus)}):\n")
-        lpu = choose("Выберите поликлинику", lpus,
-                     lambda x: f"{x[1]}\n       Адрес: {x[2] or '—'}  [{x[3]} врачей]")
-        if lpu is None:
-            print("Выход.")
-            break
-        lpu_id, lpu_name, lpu_address, _ = lpu
+    district = choose_from_list(
+        "Районы",
+        districts,
+        lambda d: f"{d.get('name')} (id={d.get('id')})",
+    )
+    if not district:
+        return
 
-        while True:
-            specs = list_specialities(conn, lpu_id)
-            print(f"\n--- {lpu_name} ---")
-            if lpu_address:
-                print(f"    Адрес: {lpu_address}")
-            print(f"\nСпециальности ({len(specs)}):\n")
-            spec = choose("Выберите специальность", specs,
-                          lambda x: f"{x[1]}  [{x[2]} врачей]")
-            if spec is None:
-                break
-            spec_id, spec_name, _ = spec
+    district_id = str(district["id"])
+    district_name = district.get("name", "—")
 
-            doctors = list_doctors(conn, lpu_id, spec_id)
-            while True:
-                print(f"\n--- {lpu_name} ---")
-                if lpu_address:
-                    print(f"    Адрес: {lpu_address}")
-                print(f"    Специальность: {spec_name}")
-                print(f"\nВрачи ({len(doctors)}):\n")
-                for i, (doc_id, doc_name) in enumerate(doctors, 1):
-                    print(f"  {i}. {doc_name}  (ID: {doc_id})")
-                print()
-                raw = input("Выберите врача для сохранения в doctor_info.json (0 — назад): ").strip()
-                if raw == "0":
-                    break
-                if raw.isdigit() and 1 <= int(raw) <= len(doctors):
-                    doc_id, doc_name = doctors[int(raw) - 1]
-                    save_doctor_info(lpu_id, lpu_name, lpu_address,
-                                     spec_id, spec_name, doc_id, doc_name)
-                    input("\nНажмите Enter, чтобы продолжить...")
-                    break
-                print("  Неверный ввод, попробуйте снова.")
-    conn.close()
+    lpus = fetch(f"/shared/district/{district_id}/lpus")
+    lpu = choose_from_list(
+        "Поликлиники (ЛПУ)",
+        lpus,
+        lpu_label,
+    )
+    if not lpu:
+        return
+
+    lpu_id = str(lpu["id"])
+    lpu_name = lpu.get("lpuShortName") or lpu.get("lpuFullName") or "—"
+
+    specs = fetch(f"/schedule/lpu/{lpu_id}/specialties")
+    spec = choose_from_list(
+        "Специальности",
+        specs,
+        lambda x: f"{x.get('name')} (id={x.get('id')})",
+    )
+    if not spec:
+        return
+
+    spec_id = str(spec["id"])
+    spec_name = spec.get("name", "—")
+
+    doctors = fetch(f"/schedule/lpu/{lpu_id}/speciality/{spec_id}/doctors")
+    doctor = choose_from_list(
+        "Врачи",
+        doctors,
+        doctor_label,
+    )
+    if not doctor:
+        return
+
+    record = {
+        "id": str(doctor["id"]),
+        "lpu_id": lpu_id,
+        "name": doctor.get("name", str(doctor["id"])),
+        "specialty": spec_name,
+        "district": district_name,
+        "lpu_name": lpu_name,
+        "aria": doctor.get("ariaNumber") or "",
+    }
+
+    save_doctor(record)
+    print("\n=== Сохранено ===")
+    print(f"Врач   : {record['name']} (id={record['id']})")
+    print(f"ЛПУ    : {record['lpu_name']} (lpu_id={record['lpu_id']})")
+    print(f"Спец.  : {record['specialty']}")
+    print(f"Район  : {record['district']}")
+    if record.get("aria"):
+        print(f"Участок: {record['aria']}")
+    print("\nФайлы doctor_info.json и watchlist.json обновлены.")
+    print("Теперь можно запускать monitor.py.")
+
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\nПрервано пользователем.")
+    main()

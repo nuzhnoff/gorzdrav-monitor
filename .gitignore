@@ -1,20 +1,19 @@
-__pycache__/
-*.pyc
-*.pyo
-.venv/
-venv/
+# секреты
 .env
-.vscode/
-.pytest_cache/
-*.ipynb
-*.db
-*.sqlite
-*.log
-data/
+*.env
 
-# JSON: игнорируем всё, КРОМЕ шаблонов .example
-*.json
-!*.json.example
-!package.json
-!tsconfig.json
-COMMANDS.md
+# служебные/runtime файлы
+state.json
+last_check.json
+*.log
+
+# python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+*.db
+*.sqlite3
+
+# временные
+find_new.py
